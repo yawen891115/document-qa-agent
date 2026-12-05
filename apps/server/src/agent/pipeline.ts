@@ -16,7 +16,7 @@ import type {
   TokenUsage,
   WebSource,
 } from "../types.js";
-import { analyzeQuestion, buildRetrievalQuery, decideRoute, wantsWeb } from "./router.js";
+import { analyzeQuestion, buildRetrievalQuery, decideRoute, wantsWeb, type QuestionIntent } from "./router.js";
 
 export interface PipelineConfig {
   topK: number;
@@ -47,6 +47,23 @@ interface WebOutcome {
   ms: number;
   cached?: boolean;
   error?: string;
+}
+
+interface GenerateInput {
+  question: string;
+  history: ChatTurn[];
+  documents: DocSource[];
+  web: WebSource[];
+  webError?: string;
+  route: Route;
+  timings: Timings;
+  elapsed: () => number;
+  signal?: AbortSignal;
+}
+
+interface GeneratedAnswer {
+  answer: string;
+  usage?: TokenUsage;
 }
 
 /**
@@ -80,15 +97,19 @@ export class QAPipeline {
     const intent = analyzeQuestion(question);
     const hasDocuments = this.kb.chunkCount > 0;
     const timings: Timings = { totalMs: 0 };
+    const startWebSearch = () => {
+      timings.webSearchStartMs = elapsed();
+      return this.searchWeb(question, signal);
+    };
+    const searchingWeb = { type: "status", stage: "web_search", message: "Searching the web…" } as const;
 
     try {
       // 1) Fan out. Start the web search immediately when it will probably be needed,
       //    so it overlaps with retrieval instead of running after it.
       let webTask: Promise<WebOutcome> | undefined;
-      if (this.web.enabled && (mode === "web" || mode === "hybrid" || (mode === "auto" && wantsWeb(intent)))) {
-        timings.webSearchStartMs = elapsed();
-        webTask = this.searchWeb(question, signal);
-        yield { type: "status", stage: "web_search", message: "Searching the web…" };
+      if (this.searchesEarly(mode, intent)) {
+        webTask = startWebSearch();
+        yield searchingWeb;
       }
 
       // 2) Retrieve document chunks.
@@ -109,13 +130,11 @@ export class QAPipeline {
         hasDocuments,
         webAvailable: this.web.enabled,
       });
-
       let webOutcome: WebOutcome | undefined;
       if (route !== "docs") {
         if (!webTask) {
-          timings.webSearchStartMs = elapsed();
-          webTask = this.searchWeb(question, signal);
-          yield { type: "status", stage: "web_search", message: "Searching the web…" };
+          webTask = startWebSearch();
+          yield searchingWeb;
         }
         webOutcome = await webTask;
         timings.webSearchMs = webOutcome.ms;
@@ -124,49 +143,14 @@ export class QAPipeline {
       // For a "docs" route a speculative search is simply left to finish in the background;
       // its result lands in the MCP server's cache.
 
-      const floor = this.config.minScore * 0.75;
-      const documents: DocSource[] =
-        route === "web"
-          ? []
-          : retrieved
-              .filter(([, score]) => mode === "docs" || score >= floor)
-              .slice(0, this.config.topK)
-              .map(([doc, score], i) => toDocSource(doc, score, i));
+      const documents = this.pickDocuments(retrieved, route, mode);
       const web = webOutcome?.sources ?? [];
-
       yield { type: "meta", route, reason, documents, web, webError: webOutcome?.error };
 
       // 4) Generate.
-      let answer = "";
-      let usage: TokenUsage | undefined;
-      if (route === "web" && web.length === 0 && webOutcome?.error) {
-        answer = `I couldn't search the web just now (${webOutcome.error}). Please try again, or ask about your documents.`;
-        timings.firstTokenMs = elapsed();
-        yield { type: "token", text: answer };
-      } else {
-        yield { type: "status", stage: "generation", message: "Writing the answer…" };
-        const messages = await qaPrompt.formatMessages({
-          today: new Date().toDateString(),
-          history: toMessages(history),
-          context: formatContext(documents, web),
-          question,
-        });
-        const stream = await this.chat.stream(messages, { signal });
-        for await (const chunk of stream) {
-          if (chunk.usage_metadata) {
-            usage = {
-              inputTokens: chunk.usage_metadata.input_tokens,
-              outputTokens: chunk.usage_metadata.output_tokens,
-              totalTokens: chunk.usage_metadata.total_tokens,
-            };
-          }
-          const text = chunk.text;
-          if (!text) continue;
-          timings.firstTokenMs ??= elapsed();
-          answer += text;
-          yield { type: "token", text };
-        }
-      }
+      const { answer, usage } = yield* this.generate({
+        question, history, documents, web, webError: webOutcome?.error, route, timings, elapsed, signal,
+      });
 
       timings.totalMs = elapsed();
       log.info("answered", { route, ...timings, docs: documents.length, web: web.length });
@@ -176,6 +160,56 @@ export class QAPipeline {
       log.error("pipeline failed", { error: err instanceof Error ? err.message : String(err) });
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** The web search is started before retrieval finishes when the mode or the question calls for it. */
+  private searchesEarly(mode: Mode, intent: QuestionIntent): boolean {
+    return this.web.enabled && (mode === "web" || mode === "hybrid" || (mode === "auto" && wantsWeb(intent)));
+  }
+
+  /** Keep the best chunks; a "web" route cites no documents. */
+  private pickDocuments(retrieved: [DocumentInterface, number][], route: Route, mode: Mode): DocSource[] {
+    if (route === "web") return [];
+    const floor = this.config.minScore * 0.75;
+    return retrieved
+      .filter(([, score]) => mode === "docs" || score >= floor)
+      .slice(0, this.config.topK)
+      .map(([doc, score], i) => toDocSource(doc, score, i));
+  }
+
+  /** Streams the answer tokens; returns the full text and the token usage reported by the model. */
+  private async *generate(input: GenerateInput): AsyncGenerator<PipelineEvent, GeneratedAnswer> {
+    const { question, history, documents, web, webError, route, timings, elapsed, signal } = input;
+    if (route === "web" && web.length === 0 && webError) {
+      const answer = `I couldn't search the web just now (${webError}). Please try again, or ask about your documents.`;
+      timings.firstTokenMs = elapsed();
+      yield { type: "token", text: answer };
+      return { answer };
+    }
+    yield { type: "status", stage: "generation", message: "Writing the answer…" };
+    const messages = await qaPrompt.formatMessages({
+      today: new Date().toDateString(),
+      history: toMessages(history),
+      context: formatContext(documents, web),
+      question,
+    });
+    let answer = "";
+    let usage: TokenUsage | undefined;
+    for await (const chunk of await this.chat.stream(messages, { signal })) {
+      if (chunk.usage_metadata) {
+        usage = {
+          inputTokens: chunk.usage_metadata.input_tokens,
+          outputTokens: chunk.usage_metadata.output_tokens,
+          totalTokens: chunk.usage_metadata.total_tokens,
+        };
+      }
+      const text = chunk.text;
+      if (!text) continue;
+      timings.firstTokenMs ??= elapsed();
+      answer += text;
+      yield { type: "token", text };
+    }
+    return { answer, usage };
   }
 
   /** Runs the pipeline to completion (used by the JSON endpoint and the benchmark). */
