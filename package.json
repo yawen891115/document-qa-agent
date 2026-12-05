@@ -19,13 +19,9 @@
     "typecheck": "npm run typecheck --workspaces",
     "ingest": "npm run ingest -w @docqa/server --",
     "bench": "npm run bench -w @docqa/server --",
-    "mcp:stdio": "npm run start:stdio -w @docqa/mcp-search",
-    "demo": "node scripts/record-demo.mjs"
+    "mcp:stdio": "npm run start:stdio -w @docqa/mcp-search"
   },
   "devDependencies": {
-    "concurrently": "^10.0.7",
-    "gifenc": "^1.0.3",
-    "playwright-core": "^1.65.1",
-    "pngjs": "^7.0.0"
+    "concurrently": "^10.0.7"
   }
 }
